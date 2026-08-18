@@ -112,13 +112,23 @@ func shadowsocksPluginOptions(plugin string) string {
 }
 
 func v2rayTransportWsPath(WebsocketOptions *option.V2RayWebsocketOptions, path string) {
-	WebsocketOptions.Path = path
+	WebsocketOptions.Path, WebsocketOptions.MaxEarlyData, WebsocketOptions.EarlyDataHeaderName = parseV2RayWebsocketEarlyData(
+		path,
+		WebsocketOptions.MaxEarlyData,
+		WebsocketOptions.EarlyDataHeaderName,
+	)
+}
+
+func parseV2RayWebsocketEarlyData(path string, maxEarlyData uint32, earlyDataHeaderName string) (string, uint32, string) {
+	if path == "" {
+		return path, maxEarlyData, earlyDataHeaderName
+	}
 	rawPath, fragment, hasFragment := strings.Cut(path, "#")
 	basePath, rawQuery, hasQuery := strings.Cut(rawPath, "?")
 	if !hasQuery {
-		return
+		return path, maxEarlyData, earlyDataHeaderName
 	}
-	var maxEarlyData uint64
+	var parsedED uint32
 	var found bool
 	parameters := strings.Split(rawQuery, "&")
 	remaining := make([]string, 0, len(parameters))
@@ -129,31 +139,37 @@ func v2rayTransportWsPath(WebsocketOptions *option.V2RayWebsocketOptions, path s
 			remaining = append(remaining, parameter)
 			continue
 		}
-		if !found {
-			value, err := url.QueryUnescape(rawValue)
-			if err != nil {
-				return
-			}
-			maxEarlyData, err = strconv.ParseUint(value, 10, 32)
-			if err != nil {
-				return
-			}
-			found = true
+		if found {
+			continue
 		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return path, maxEarlyData, earlyDataHeaderName
+		}
+		earlyData, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return path, maxEarlyData, earlyDataHeaderName
+		}
+		parsedED = uint32(earlyData)
+		found = true
 	}
 	if !found {
-		return
+		return path, maxEarlyData, earlyDataHeaderName
 	}
-	// Preserve the ordering and encoding of all other query parameters.
-	WebsocketOptions.Path = basePath
+	newPath := basePath
 	if len(remaining) > 0 {
-		WebsocketOptions.Path += "?" + strings.Join(remaining, "&")
+		newPath += "?" + strings.Join(remaining, "&")
 	}
 	if hasFragment {
-		WebsocketOptions.Path += "#" + fragment
+		newPath += "#" + fragment
 	}
-	WebsocketOptions.EarlyDataHeaderName = "Sec-WebSocket-Protocol"
-	WebsocketOptions.MaxEarlyData = uint32(maxEarlyData)
+	if maxEarlyData == 0 {
+		maxEarlyData = parsedED
+	}
+	if earlyDataHeaderName == "" {
+		earlyDataHeaderName = "Sec-WebSocket-Protocol"
+	}
+	return newPath, maxEarlyData, earlyDataHeaderName
 }
 
 func v2rayTransportWs(host string, path string) option.V2RayWebsocketOptions {
