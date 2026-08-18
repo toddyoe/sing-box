@@ -443,7 +443,7 @@ proxies:
     public-key: %q
     ip: 172.16.0.2
 `, keys.privateKeySEC1, keys.publicKeySPKI)
-		_, _, err := ParseSubscription(context.Background(), yamlDoc, nil, nil, nil, nil, "sub")
+		_, _, err := ParseSubscription(context.Background(), yamlDoc, nil, nil, nil, nil)
 		require.ErrorContains(t, err, "no servers found")
 	})
 
@@ -733,7 +733,7 @@ proxies:
     sni: trojan.example.com
 `, keys.privateKeySEC1, keys.publicKeySPKI, keys.privateKeySEC1, keys.publicKeySPKI)
 
-	// Default: on_demand is false, override_tls applies to trojan ONLY, dialer-proxy qualified to sub/upstream.
+	// Default: on_demand is false, override_tls applies to trojan ONLY, dialer-proxy keeps the source tag.
 	outbounds, endpoints, err := ParseSubscription(
 		context.Background(),
 		yamlDoc,
@@ -745,7 +745,6 @@ proxies:
 		},
 		nil,
 		nil,
-		"sub",
 	)
 	require.NoError(t, err)
 	require.Len(t, outbounds, 1)
@@ -756,7 +755,7 @@ proxies:
 
 	h2Opts := endpoints[0].Options.(*option.MASQUEClientEndpointOptions)
 	require.False(t, h2Opts.OnDemand)
-	require.Equal(t, "sub/upstream", h2Opts.Detour)
+	require.Equal(t, "upstream", h2Opts.Detour)
 	require.Equal(t, "en0", h2Opts.BindInterface)
 	require.Equal(t, &option.OutboundTLSOptions{
 		Enabled:    true,
@@ -772,7 +771,6 @@ proxies:
 		&option.OverrideTLSOptions{Insecure: common.Ptr(true)},
 		nil,
 		&option.OverrideEndpointOptions{OnDemand: common.Ptr(true)},
-		"sub",
 	)
 	require.NoError(t, err)
 	h2OptsTrue := endpointsTrue[0].Options.(*option.MASQUEClientEndpointOptions)
@@ -787,7 +785,6 @@ proxies:
 		nil,
 		nil,
 		&option.OverrideEndpointOptions{OnDemand: common.Ptr(false)},
-		"sub",
 	)
 	require.NoError(t, err)
 	h2OptsFalse := endpointsFalse[0].Options.(*option.MASQUEClientEndpointOptions)

@@ -3,6 +3,8 @@ package option
 import (
 	"context"
 	"reflect"
+	"strings"
+	"unicode"
 
 	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -67,6 +69,7 @@ type ProviderLocalOptions struct {
 	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
 	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
 	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
+	OverrideTag      *OverrideTagOptions      `json:"override_tag,omitempty"`
 }
 
 type ProviderRemoteOptions struct {
@@ -85,6 +88,7 @@ type ProviderRemoteOptions struct {
 	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
 	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
 	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
+	OverrideTag      *OverrideTagOptions      `json:"override_tag,omitempty"`
 
 	// Deprecated: use http_client instead
 	DownloadDetour string `json:"download_detour,omitempty" reference:"outbound" schema:"omit"`
@@ -154,6 +158,58 @@ type ProviderHealthCheckOptions struct {
 type OverrideAnyTLSOptions struct {
 	ClientMetadata *string `json:"client_metadata,omitempty"`
 	DisableReuse   *bool   `json:"disable_reuse,omitempty"`
+}
+
+type _OverrideTagOptions struct {
+	AdditionalPrefix string `json:"additional_prefix,omitempty"`
+	AdditionalSuffix string `json:"additional_suffix,omitempty"`
+	WithProvider     bool   `json:"with_provider,omitempty"`
+}
+
+type OverrideTagOptions _OverrideTagOptions
+
+func (o *OverrideTagOptions) UnmarshalJSON(content []byte) error {
+	type native OverrideTagOptions
+	var decoded native
+	err := json.Unmarshal(content, &decoded)
+	if err != nil {
+		return err
+	}
+	decoded.AdditionalPrefix = strings.TrimLeftFunc(decoded.AdditionalPrefix, unicode.IsSpace)
+	decoded.AdditionalSuffix = strings.TrimRightFunc(decoded.AdditionalSuffix, unicode.IsSpace)
+	*o = OverrideTagOptions(decoded)
+	return nil
+}
+
+func (o *OverrideTagOptions) Apply(tag string) string {
+	if o == nil {
+		return tag
+	}
+	prefix := strings.TrimLeftFunc(o.AdditionalPrefix, unicode.IsSpace)
+	suffix := strings.TrimRightFunc(o.AdditionalSuffix, unicode.IsSpace)
+	if prefix == "" && suffix == "" {
+		return tag
+	}
+	return prefix + tag + suffix
+}
+
+func (o *OverrideTagOptions) Resolve(tag string, providerTag string) string {
+	tag = o.Apply(tag)
+	if o != nil && o.WithProvider && providerTag != "" {
+		return "[" + providerTag + "] " + tag
+	}
+	return tag
+}
+
+func (o OverrideTagOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("OverrideTagOptions", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_OverrideTagOptions]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
 }
 
 type _OverrideEndpointOptions struct {

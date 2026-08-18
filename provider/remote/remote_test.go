@@ -255,10 +255,10 @@ func TestProviderRemoteCacheReappliesEndpointOverride(t *testing.T) {
 			p1.cacheFile = cache
 			p1.httpClient = server.Client()
 			require.NoError(t, p1.fetch(ctx1, true))
-			require.Contains(t, captured1, "sub/mq")
-			require.False(t, captured1["sub/mq"].OnDemand)
-			require.NotNil(t, captured1["sub/mq"].TLS)
-			require.False(t, captured1["sub/mq"].TLS.Insecure)
+			require.Contains(t, captured1, "mq")
+			require.False(t, captured1["mq"].OnDemand)
+			require.NotNil(t, captured1["mq"].TLS)
+			require.False(t, captured1["mq"].TLS.Insecure)
 
 			// Offline cache restore with omitted override preserves subscription's original on_demand=true.
 			ctx2, captured2 := newEndpointEnv(cache)
@@ -272,8 +272,8 @@ func TestProviderRemoteCacheReappliesEndpointOverride(t *testing.T) {
 			loaded, err := p2.loadCacheFile()
 			require.NoError(t, err)
 			require.True(t, loaded)
-			require.Contains(t, captured2, "sub/mq")
-			require.True(t, captured2["sub/mq"].OnDemand)
+			require.Contains(t, captured2, "mq")
+			require.True(t, captured2["mq"].OnDemand)
 
 			// Offline cache restore with explicit override_endpoint.on_demand=false reapplies false.
 			ctx3, captured3 := newEndpointEnv(cache)
@@ -288,8 +288,8 @@ func TestProviderRemoteCacheReappliesEndpointOverride(t *testing.T) {
 			loaded, err = p3.loadCacheFile()
 			require.NoError(t, err)
 			require.True(t, loaded)
-			require.Contains(t, captured3, "sub/mq")
-			require.False(t, captured3["sub/mq"].OnDemand)
+			require.Contains(t, captured3, "mq")
+			require.False(t, captured3["mq"].OnDemand)
 		})
 	}
 }
