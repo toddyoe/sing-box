@@ -16,6 +16,7 @@ jobs:
   sync:
     name: Rebase onto upstream and reapply local commits
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       # GITHUB_TOKEN cannot create/update workflow files. Resetting onto
       # upstream often adds .github/workflows/*.yml (e.g. android-ebpf.yml),
@@ -37,14 +38,17 @@ jobs:
           persist-credentials: true
           token: ${{ secrets.SYNC_GITHUB_TOKEN }}
 
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
       - name: Sync upstream and reapply local commits
         env:
           UPSTREAM_URL: https://github.com/reF1nd/sing-box.git
           UPSTREAM_BRANCH: reF1nd-testing
           LOCAL_BRANCH: reF1nd-testing
-          # Commits authored by these names/emails are this fork's own work
-          # Comma-separated. github.repository_owner matches author
-          LOCAL_AUTHORS: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
 
@@ -59,47 +63,12 @@ jobs:
 
           UPSTREAM_REF="upstream/$UPSTREAM_BRANCH"
 
-          # GitHub forks keep the SHAs they cloned. If upstream later rebases or
-          # force-pushes, the fork and upstream share messages/authors but not
-          # commit IDs. `UPSTREAM..HEAD` then lists hundreds of rewritten
-          # upstream commits as "local", and cherry-picking them produces the
-          # "N commits ahead" balloon. Only replay this fork's own authors, and
-          # skip any that are metadata-equivalent to something already upstream.
-
-          AUTHOR_FILE="$(mktemp)"
-          printf '%s' "${LOCAL_AUTHORS:-}" | tr ',' '\n' \
-            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
-            | grep -v '^$' > "$AUTHOR_FILE" || true
-          if [ ! -s "$AUTHOR_FILE" ]; then
-            echo "LOCAL_AUTHORS is empty" >&2
-            exit 1
-          fi
-
-          AUTHOR_ARGS=()
-          while IFS= read -r needle; do
-            # git --author is a regex; escape metacharacters.
-            escaped="$(printf '%s' "$needle" | sed 's/[].[^$*\\]/\\&/g')"
-            AUTHOR_ARGS+=(--author="$escaped")
-          done < "$AUTHOR_FILE"
-
-          UPSTREAM_SIGS="$(mktemp)"
-          git log --format='%an%x09%ae%x09%at%x09%s' "$UPSTREAM_REF" | sort -u > "$UPSTREAM_SIGS"
-
-          CANDIDATES="$(mktemp)"
-          git rev-list --reverse --no-merges "${AUTHOR_ARGS[@]}" "$UPSTREAM_REF..HEAD" > "$CANDIDATES" || true
-
+          # Replay only commits on the fork side of the graph. The symmetric
+          # difference handles upstream advancing normally, while --cherry-pick
+          # drops rewritten upstream commits that are already present by patch.
           OUR_COMMITS_FILE="$(mktemp)"
-          : > "$OUR_COMMITS_FILE"
-          if [ -s "$CANDIDATES" ]; then
-            while read -r sha; do
-              sig="$(git log -1 --format='%an%x09%ae%x09%at%x09%s' "$sha")"
-              if grep -Fxq "$sig" "$UPSTREAM_SIGS"; then
-                echo "Skipping $sha (equivalent commit already on upstream)"
-                continue
-              fi
-              echo "$sha" >> "$OUR_COMMITS_FILE"
-            done < "$CANDIDATES"
-          fi
+          git rev-list --reverse --no-merges --right-only --cherry-pick \
+            "$UPSTREAM_REF...HEAD" > "$OUR_COMMITS_FILE"
 
           echo "Local-only commits to reapply:"
           if [ -s "$OUR_COMMITS_FILE" ]; then
@@ -140,7 +109,7 @@ jobs:
             echo "Applying $sha $subject"
 
             set +e
-            git cherry-pick -x "$sha"
+            git cherry-pick -x --empty=drop "$sha"
             local status=$?
             set -e
 
@@ -151,20 +120,19 @@ jobs:
             local conflicts
             conflicts="$(git diff --name-only --diff-filter=U || true)"
             if [ -z "$conflicts" ]; then
-              echo "Skipping empty or already-applied commit $sha"
-              git cherry-pick --skip || git cherry-pick --abort || true
-              return 0
+              echo "::error::Failed to apply $sha $subject without a merge conflict"
+              git status --short
+              git cherry-pick --abort || true
+              echo "Sync stopped without pushing. Inspect the failed cherry-pick output above."
+              return 1
             fi
 
-            # Apply-local-commits phase: keep this repository's incoming changes on conflict.
-            echo "Conflict while applying $sha, taking this repository's commit"
-            git checkout --theirs -- .
-            git add -A
-            if git diff --cached --quiet; then
-              git cherry-pick --skip || git cherry-pick --abort || true
-              return 0
-            fi
-            GIT_EDITOR=true git cherry-pick --continue
+            echo "::error::Conflict while applying $sha $subject"
+            printf "Conflicting files:\n%s\n" "$conflicts"
+            git status --short
+            git cherry-pick --abort
+            echo "Sync stopped without pushing. Resolve this commit manually on top of upstream, then rerun the workflow."
+            return 1
           }
 
           if [ -s "$OUR_COMMITS_FILE" ]; then
@@ -176,4 +144,15 @@ jobs:
           echo "Resulting commits on top of upstream:"
           git log --oneline "$UPSTREAM_REF..HEAD" || true
 
+          echo "Validating synced tree before push"
+          git diff --check
+          go test ./adapter/provider/... ./provider/remote/...
+          TAGS="$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_WINDOWS)"
+          LDFLAGS_SHARED="$(tr -d '\r\n' < release/LDFLAGS)"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
+            -trimpath \
+            -tags "$TAGS" \
+            -ldflags "$LDFLAGS_SHARED" \
+            -o "${RUNNER_TEMP}/sing-box-sync-check.exe" \
+            ./cmd/sing-box
           git push --force-with-lease="refs/heads/${LOCAL_BRANCH}:origin/${LOCAL_BRANCH}" origin "HEAD:${LOCAL_BRANCH}"
