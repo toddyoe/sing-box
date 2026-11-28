@@ -21,6 +21,8 @@ type updateNode struct {
 // introduce a detour and its users in either order without restarting them.
 func (a *Adapter) UpdateNodes(outOpts []option.Outbound, epOpts []option.Endpoint) error {
 	outTags, epTags := a.resolveOutboundTags(outOpts), a.resolveEndpointTags(epOpts)
+	a.rewriteOutboundDetours(outOpts, outTags, epOpts)
+	a.rewriteEndpointDetours(epOpts, epTags, outOpts)
 	nodes := make(map[string]updateNode, len(outOpts)+len(epOpts))
 	tags := append(append([]string(nil), outTags...), epTags...)
 	for i := range outOpts {

@@ -59,9 +59,8 @@ func NewProviderInline(ctx context.Context, router adapter.Router, logFactory lo
 		ctx:     ctx,
 		logger:  logger,
 	}
-	provider.UpdateOutbounds(nil, options.Outbounds, options.Endpoints)
-	if len(options.Endpoints) > 0 {
-		provider.UpdateEndpoints(nil, options.Endpoints, options.Outbounds)
+	if err := provider.UpdateNodes(options.Outbounds, options.Endpoints); err != nil {
+		return nil, err
 	}
 	return provider, nil
 }
@@ -152,9 +151,10 @@ func (s *ProviderLocal) reloadFile(path string) error {
 	if err != nil {
 		return err
 	}
-	s.UpdateOutbounds(s.lastOutOpts, outboundOpts, endpointOpts)
+	if err = s.UpdateNodes(outboundOpts, endpointOpts); err != nil {
+		return err
+	}
 	s.lastOutOpts = outboundOpts
-	s.UpdateEndpoints(s.lastEPOpts, endpointOpts, outboundOpts)
 	s.lastEPOpts = endpointOpts
 	return nil
 }

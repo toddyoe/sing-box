@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
+    inputs:
+      sync_base_sha:
+        description: "Optional recovery base SHA when the Sync-Base trailer is missing"
+        required: false
+        type: string
 
 concurrency:
   group: sync-reF1nd-testing
@@ -14,8 +19,9 @@ permissions:
 
 jobs:
   sync:
-    name: Rebase onto upstream and reapply local commits
+    name: Rebase local commits onto upstream
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       # GITHUB_TOKEN cannot create/update workflow files. Resetting onto
       # upstream often adds .github/workflows/*.yml (e.g. android-ebpf.yml),
@@ -37,14 +43,22 @@ jobs:
           persist-credentials: true
           token: ${{ secrets.SYNC_GITHUB_TOKEN }}
 
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
       - name: Sync upstream and reapply local commits
         env:
           UPSTREAM_URL: https://github.com/reF1nd/sing-box.git
           UPSTREAM_BRANCH: reF1nd-testing
           LOCAL_BRANCH: reF1nd-testing
-          # Commits authored by these names/emails are this fork's own work
-          # Comma-separated. github.repository_owner matches author
-          LOCAL_AUTHORS: ${{ github.repository_owner }}
+          SYNC_TRAILER_KEY: X-Sing-Box-Sync-Base
+          RECOVERY_BASE_SHA: ${{ github.event.inputs.sync_base_sha }}
+          # One-time bootstrap for branches created before the trailer existed.
+          # After the first successful run, the latest trailer is authoritative.
+          BOOTSTRAP_BASE_SHA: cd36ee30ef4c0bebe236cff8d89157bbbc2409cb
         run: |
           set -euo pipefail
 
@@ -52,54 +66,61 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
-          git fetch --no-tags origin "$LOCAL_BRANCH"
-          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          git fetch --no-tags origin "+refs/heads/${LOCAL_BRANCH}:refs/remotes/origin/${LOCAL_BRANCH}"
 
-          git checkout -B "$LOCAL_BRANCH" "origin/$LOCAL_BRANCH"
+          ORIGINAL_HEAD="$(git rev-parse "origin/$LOCAL_BRANCH")"
+          REMOTE_LOCAL_SHA="$ORIGINAL_HEAD"
+          git checkout -B "$LOCAL_BRANCH" "$ORIGINAL_HEAD"
+
+          # The trailer records the upstream boundary used by the previous
+          # successful sync. Search history because user commits added after
+          # the last sync do not contain or change this trailer.
+          BASE_SHA=""
+          BASE_SOURCE=""
+          if [ -n "${RECOVERY_BASE_SHA:-}" ]; then
+            BASE_SHA="$(printf "%s" "$RECOVERY_BASE_SHA" | tr -d "[:space:]")"
+            BASE_SOURCE="workflow_dispatch input"
+          else
+            SYNC_BASE_COMMIT="$(git log --format=%H --grep="^${SYNC_TRAILER_KEY}: " -1 "$ORIGINAL_HEAD")"
+            if [ -n "$SYNC_BASE_COMMIT" ]; then
+              BASE_SHA="$(git show -s --format=%B "$SYNC_BASE_COMMIT" | git interpret-trailers --parse | sed -n "s/^${SYNC_TRAILER_KEY}: //p" | head -n 1)"
+              BASE_SOURCE="trailer on $SYNC_BASE_COMMIT"
+            fi
+          fi
+
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="$BOOTSTRAP_BASE_SHA"
+            BASE_SOURCE="one-time bootstrap"
+          fi
+
+          git fetch --no-tags upstream "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
 
           UPSTREAM_REF="upstream/$UPSTREAM_BRANCH"
+          UPSTREAM_SHA="$(git rev-parse "$UPSTREAM_REF")"
 
-          # GitHub forks keep the SHAs they cloned. If upstream later rebases or
-          # force-pushes, the fork and upstream share messages/authors but not
-          # commit IDs. `UPSTREAM..HEAD` then lists hundreds of rewritten
-          # upstream commits as "local", and cherry-picking them produces the
-          # "N commits ahead" balloon. Only replay this fork's own authors, and
-          # skip any that are metadata-equivalent to something already upstream.
+          echo "Sync base: $BASE_SHA ($BASE_SOURCE)"
+          echo "Upstream target: $UPSTREAM_SHA"
 
-          AUTHOR_FILE="$(mktemp)"
-          printf '%s' "${LOCAL_AUTHORS:-}" | tr ',' '\n' \
-            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
-            | grep -v '^$' > "$AUTHOR_FILE" || true
-          if [ ! -s "$AUTHOR_FILE" ]; then
-            echo "LOCAL_AUTHORS is empty" >&2
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::Sync base $BASE_SHA from $BASE_SOURCE is not available"
             exit 1
           fi
 
-          AUTHOR_ARGS=()
-          while IFS= read -r needle; do
-            # git --author is a regex; escape metacharacters.
-            escaped="$(printf '%s' "$needle" | sed 's/[].[^$*\\]/\\&/g')"
-            AUTHOR_ARGS+=(--author="$escaped")
-          done < "$AUTHOR_FILE"
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$ORIGINAL_HEAD"; then
+            echo "::error::Sync base $BASE_SHA from $BASE_SOURCE is not an ancestor of origin/$LOCAL_BRANCH"
+            echo "Set workflow_dispatch input sync_base_sha to the correct local boundary."
+            exit 1
+          fi
 
-          UPSTREAM_SIGS="$(mktemp)"
-          git log --format='%an%x09%ae%x09%at%x09%s' "$UPSTREAM_REF" | sort -u > "$UPSTREAM_SIGS"
-
-          CANDIDATES="$(mktemp)"
-          git rev-list --reverse --no-merges "${AUTHOR_ARGS[@]}" "$UPSTREAM_REF..HEAD" > "$CANDIDATES" || true
+          LOCAL_MERGES="$(git rev-list --merges "$BASE_SHA..$ORIGINAL_HEAD")"
+          if [ -n "$LOCAL_MERGES" ]; then
+            echo "::error::Local commits contain merge commits; a linear patch series is required"
+            printf "%s\n" "$LOCAL_MERGES"
+            exit 1
+          fi
 
           OUR_COMMITS_FILE="$(mktemp)"
-          : > "$OUR_COMMITS_FILE"
-          if [ -s "$CANDIDATES" ]; then
-            while read -r sha; do
-              sig="$(git log -1 --format='%an%x09%ae%x09%at%x09%s' "$sha")"
-              if grep -Fxq "$sig" "$UPSTREAM_SIGS"; then
-                echo "Skipping $sha (equivalent commit already on upstream)"
-                continue
-              fi
-              echo "$sha" >> "$OUR_COMMITS_FILE"
-            done < "$CANDIDATES"
-          fi
+          git rev-list --reverse "$BASE_SHA..$ORIGINAL_HEAD" > "$OUR_COMMITS_FILE"
 
           echo "Local-only commits to reapply:"
           if [ -s "$OUR_COMMITS_FILE" ]; then
@@ -110,70 +131,60 @@ jobs:
             echo "(none)"
           fi
 
-          ours_count=0
-          if [ -s "$OUR_COMMITS_FILE" ]; then
-            ours_count="$(wc -l < "$OUR_COMMITS_FILE" | tr -d ' ')"
+          if [ "$BASE_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "Already based on $UPSTREAM_REF; nothing to sync"
+            exit 0
           fi
 
-          # "Already based on upstream" is not enough: a previous bad sync can
-          # leave hundreds of cherry-picked upstream commits on top. Only skip
-          # when the commits on top are exactly this fork's own work.
-          if git merge-base --is-ancestor "$UPSTREAM_REF" HEAD; then
-            extra_count="$(git rev-list --count "$UPSTREAM_REF..HEAD")"
-            if [ "$extra_count" -eq "$ours_count" ]; then
-              echo "Already based on $UPSTREAM_REF with only $ours_count local commit(s), nothing to sync"
-              exit 0
+          echo "Rebasing local commits from $BASE_SHA onto $UPSTREAM_SHA"
+          if [ -s "$OUR_COMMITS_FILE" ]; then
+            if ! git rebase --empty=drop --onto "$UPSTREAM_REF" "$BASE_SHA" "$ORIGINAL_HEAD"; then
+              echo "::error::Rebase stopped with conflicts"
+              git diff --name-only --diff-filter=U || true
+              git status --short || true
+              git rebase --abort || true
+              echo "Sync stopped without pushing. Resolve this local patch series on top of upstream, then rerun the workflow."
+              exit 1
             fi
-            echo "Based on $UPSTREAM_REF but HEAD has $extra_count extra commit(s) vs $ours_count local; rewriting"
           else
-            echo "Not based on $UPSTREAM_REF; resetting and replaying $ours_count local commit(s)"
+            git reset --hard "$UPSTREAM_REF"
           fi
 
-          # Phase 1: force-sync to upstream. Linear history (rebase-style, no merge commit).
-          git reset --hard "$UPSTREAM_REF"
+          if ! git merge-base --is-ancestor "$UPSTREAM_REF" HEAD; then
+            echo "::error::Rebase result is not based on $UPSTREAM_REF"
+            git status --short
+            exit 1
+          fi
 
-          # Phase 2: replay this fork's own commits on top of the synced tree.
-          apply_commit() {
-            local sha="$1"
-            local subject
-            subject="$(git log -1 --format='%s' "$sha")"
-            echo "Applying $sha $subject"
-
-            set +e
-            git cherry-pick -x "$sha"
-            local status=$?
-            set -e
-
-            if [ "$status" -eq 0 ]; then
-              return 0
-            fi
-
-            local conflicts
-            conflicts="$(git diff --name-only --diff-filter=U || true)"
-            if [ -z "$conflicts" ]; then
-              echo "Skipping empty or already-applied commit $sha"
-              git cherry-pick --skip || git cherry-pick --abort || true
-              return 0
-            fi
-
-            # Apply-local-commits phase: keep this repository's incoming changes on conflict.
-            echo "Conflict while applying $sha, taking this repository's commit"
-            git checkout --theirs -- .
-            git add -A
-            if git diff --cached --quiet; then
-              git cherry-pick --skip || git cherry-pick --abort || true
-              return 0
-            fi
-            GIT_EDITOR=true git cherry-pick --continue
-          }
-
-          if [ -s "$OUR_COMMITS_FILE" ]; then
-            while read -r sha; do
-              apply_commit "$sha"
-            done < "$OUR_COMMITS_FILE"
+          if [ "$(git rev-list --count "$UPSTREAM_REF..HEAD")" -gt 0 ]; then
+            SYNC_MESSAGE_FILE="$(mktemp)"
+            git show -s --format=%B HEAD > "$SYNC_MESSAGE_FILE"
+            git interpret-trailers \
+              --in-place \
+              --if-exists replace \
+              --trailer "${SYNC_TRAILER_KEY}: ${UPSTREAM_SHA}" \
+              "$SYNC_MESSAGE_FILE"
+            git commit --amend --allow-empty --no-verify --no-gpg-sign --cleanup=verbatim --file="$SYNC_MESSAGE_FILE"
+          else
+            echo "No local commits remain; no Sync-Base trailer to update"
           fi
 
           echo "Resulting commits on top of upstream:"
           git log --oneline "$UPSTREAM_REF..HEAD" || true
 
-          git push --force-with-lease="refs/heads/${LOCAL_BRANCH}:origin/${LOCAL_BRANCH}" origin "HEAD:${LOCAL_BRANCH}"
+          echo "Validating synced tree before push"
+          git diff --check
+          go test ./adapter/provider/... ./provider/remote/...
+          TAGS="$(tr -d '\r\n' < release/DEFAULT_BUILD_TAGS_WINDOWS)"
+          LDFLAGS_SHARED="$(tr -d '\r\n' < release/LDFLAGS)"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
+            -trimpath \
+            -tags "$TAGS" \
+            -ldflags "$LDFLAGS_SHARED" \
+            -o "${RUNNER_TEMP}/sing-box-sync-check.exe" \
+            ./cmd/sing-box
+
+          git push \
+            --force-with-lease="refs/heads/${LOCAL_BRANCH}:${REMOTE_LOCAL_SHA}" \
+            origin \
+            "HEAD:refs/heads/${LOCAL_BRANCH}"
